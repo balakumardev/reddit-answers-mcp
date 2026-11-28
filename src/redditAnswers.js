@@ -70,38 +70,80 @@ function extractPageTitle(html) {
   return html.match(/<title>(.*?)<\/title>/i)?.[1]?.trim() ?? "";
 }
 
+function parseAttributes(tag) {
+  const attributes = {};
+  const pattern = /([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  // Skip the tag name itself, then read name="value" pairs in any order.
+  const body = tag.replace(/^<\s*[a-zA-Z0-9]+/, "").replace(/\/?>$/, "");
+
+  for (const match of body.matchAll(pattern)) {
+    attributes[match[1].toLowerCase()] = match[2] ?? match[3] ?? match[4] ?? "";
+  }
+
+  return attributes;
+}
+
+function parseChallengeForm(html) {
+  const formMatch = html.match(/<form\b[^>]*>([\s\S]*?)<\/form>/i);
+  if (!formMatch) {
+    return null;
+  }
+
+  const formAttributes = parseAttributes(formMatch[0].match(/^<form\b[^>]*>/i)[0]);
+  const inputs = [];
+
+  for (const inputTag of formMatch[1].match(/<input\b[^>]*>/gi) ?? []) {
+    const attributes = parseAttributes(inputTag);
+    if (attributes.name) {
+      inputs.push({ name: attributes.name, value: attributes.value ?? "" });
+    }
+  }
+
+  return { action: formAttributes.action ?? "", inputs };
+}
+
 function isChallengePage(html) {
-  return /name="js_challenge"\s+value="1"/i.test(html) && /name="solution"/i.test(html);
+  const form = parseChallengeForm(html);
+  if (!form) {
+    return false;
+  }
+
+  const names = new Set(form.inputs.map((input) => input.name));
+  return names.has("solution") && names.has("js_challenge");
 }
 
 function parseChallenge(html, requestUrl) {
-  // Reddit changed the token field name from "token" to "jsc_token"
-  const tokenMatch = html.match(/name="(jsc_token|token)"\s+value="([^"]+)"/i);
-  const token = tokenMatch?.[2];
-  const tokenParamName = tokenMatch?.[1] ?? "token";
-  const formAction = html.match(/<form[^>]*action="([^"]+)"/i)?.[1];
-  const seed = html.match(/await\s*\(\s*async\s+([a-zA-Z_$][\w$]*)\s*=>\s*\1\s*\+\s*\1\s*\)\s*\(\s*"([^"]+)"\s*\)/)?.[2];
+  const form = parseChallengeForm(html);
+  const seed = html.match(
+    /await\s*\(\s*async\s*\(?\s*([a-zA-Z_$][\w$]*)\s*\)?\s*=>\s*\1\s*\+\s*\1\s*\)\s*\(\s*"([^"]+)"\s*\)/,
+  )?.[2];
 
-  if (!token || !formAction || !seed) {
+  if (!form || !form.action || !seed) {
     return null;
   }
 
   const originalUrl = new URL(requestUrl);
-  const solvedUrl = new URL(formAction, requestUrl);
+  const solvedUrl = new URL(form.action, requestUrl);
 
+  // A GET form submit drops the action's query string, and the page's onsubmit hook re-adds
+  // the current location's params, so carry the original params over.
   for (const [key, value] of originalUrl.searchParams) {
     if (!solvedUrl.searchParams.has(key)) {
       solvedUrl.searchParams.set(key, value);
     }
   }
 
-  solvedUrl.searchParams.set("solution", `${seed}${seed}`);
-  solvedUrl.searchParams.set("js_challenge", "1");
-  solvedUrl.searchParams.set(tokenParamName, token);
+  // Reddit renames the hidden verification fields from time to time (token -> jsc_token, plus a new
+  // jsc_orig_r). Echo back every hidden input the form declares instead of naming them here.
+  const fields = {};
+  for (const input of form.inputs) {
+    fields[input.name] = input.name === "solution" ? `${seed}${seed}` : input.value;
+    solvedUrl.searchParams.set(input.name, fields[input.name]);
+  }
 
   return {
     seed,
-    token,
+    fields,
     solvedUrl: solvedUrl.toString(),
   };
 }
@@ -519,7 +561,13 @@ export class RedditAnswersClient {
 
       const challenge = parseChallenge(html, currentUrl);
       if (!challenge) {
-        throw new Error(`Reddit challenge page could not be parsed for ${currentUrl}`);
+        const form = parseChallengeForm(html);
+        const fieldNames = form?.inputs.map((input) => input.name).join(", ") || "none";
+        throw new Error(
+          `Reddit challenge page could not be parsed for ${currentUrl} ` +
+            `(form action: ${form?.action || "missing"}, inputs: ${fieldNames}, ` +
+            `seed script: ${/async\s*\(?\s*\w+\s*\)?\s*=>/.test(html) ? "found but unrecognised" : "missing"})`,
+        );
       }
 
       currentUrl = challenge.solvedUrl;

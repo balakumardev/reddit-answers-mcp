@@ -126,7 +126,8 @@ function renderBlock(node, options) {
     case "ra:grid":
       return (node.c ?? []).map((child) => renderBlock(child, options)).filter(Boolean).join("\n");
     case "ra:subreddit":
-      return node.name ?? node.id ?? "";
+      // Reddit sends bare `{ id: "t5_..." }` nodes; the ids are already returned as sourceSubredditIds.
+      return node.name ?? "";
     case "ra:subreddit_source_bar":
     case "ra:post_sources":
     case "ra:post_source":
